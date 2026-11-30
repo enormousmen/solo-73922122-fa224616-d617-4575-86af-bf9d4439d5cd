@@ -51,6 +51,17 @@
     .job .msg.ok { color: var(--ok); }
     .actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
     a.dl { color: var(--ok); font-weight: 600; }
+    .remnant {
+      margin-top: 8px; padding: 8px 10px; border-radius: 6px;
+      border: 1px solid var(--warn); background: rgba(245, 185, 66, .08);
+      font-size: 12px; color: var(--warn);
+    }
+    .remnant.reclaimed, .remnant.unavailable, .remnant.delete_failed {
+      border-color: var(--line); color: var(--muted); background: #0d1628;
+    }
+    .remnant.delete_failed { border-color: var(--err); color: var(--err); }
+    .remnant a { color: var(--warn); font-weight: 600; }
+    .remnant strong { color: var(--text); }
     .notice { min-height: 20px; margin-top: 10px; }
     .notice.err { color: var(--err); }
     .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
@@ -74,7 +85,8 @@
       <span style="flex:1"></span>
       <button id="submitTwo">提交两份内置样例</button>
       <button id="submitOne" class="ghost">只提交样例 A</button>
-      <button id="submitFault" class="ghost" title="在归并写出结果的过程中注入写盘失败">提交 A（归并中途写盘失败）</button>
+      <button id="submitFault" class="ghost" title="在归并写出结果的过程中注入写盘失败，并留存残件">提交 A（归并写盘失败·留残件）</button>
+      <button id="submitFaultPair" class="ghost" title="第一单注入写盘失败留残件，第二单排队；残件会被自动回收让第二单开工">故障留样 + 排队单自动回收（演示）</button>
     </div>
     <div class="gauge">
       <div class="bar"><i id="quotaBar"></i></div>
@@ -142,6 +154,31 @@ function fmtState(s) {
   })[s] || s;
 }
 
+function remnantBlock(job) {
+  const r = job.remnant;
+  if (!r) return "";
+  const head = {
+    retained: "故障残件（归并写盘失败现场）",
+    reclaimed: "故障残件已回收",
+    unavailable: "无残件可留存",
+    delete_failed: "残件删除失败"
+  }[r.state] || "残件";
+  let detail = "";
+  if (r.state === "retained") {
+    const trunc = r.truncated
+      ? `原文件 ${fmtBytes(r.original_bytes)}，仅保留末尾 ${fmtBytes(r.max_bytes)}（含未写完的末行）`
+      : `完整保留 ${fmtBytes(r.bytes_on_disk)}（含未写完的末行）`;
+    detail = `
+      <div><strong>${trunc}</strong>，残件按盘上 ${fmtBytes(r.bytes_on_disk)} 计入暂存额度</div>
+      <div style="margin-top:4px">
+        <a href="/api/jobs/${job.id}/remnant">下载残件（原始字节）</a>
+      </div>`;
+  } else {
+    detail = `<div>${escapeHtml(r.reason || "该残件当前不可下载")}</div>`;
+  }
+  return `<div class="remnant ${r.state}"><strong>${head}</strong>${detail}</div>`;
+}
+
 function renderQuota(q) {
   const used = Math.min(q.used, q.capacity);
   const pct = q.capacity ? (used / q.capacity) * 100 : 0;
@@ -181,6 +218,7 @@ function renderJobs(jobs) {
       </div>
       <div class="bar"><i style="width:${pct}%;background:${job.state === 'failed' ? 'var(--err)' : job.state === 'paused' ? 'var(--warn)' : 'var(--accent)'}"></i></div>
       <div class="msg ${job.state === 'failed' ? 'err' : job.state === 'done' ? 'ok' : ''}">${escapeHtml(job.message || "")}</div>
+      ${remnantBlock(job)}
       <div class="actions">
         <button class="ghost" data-act="pause" data-id="${job.id}" ${canPause ? "" : "disabled"} title="在下一个检查点暂停（归并过程中也会停下）">暂停</button>
         <button class="ghost" data-act="resume" data-id="${job.id}" ${canResume ? "" : "disabled"}>继续</button>
@@ -281,6 +319,8 @@ async function submitSamples(names, extra = {}) {
 $("#submitTwo").addEventListener("click", () => submitSamples(["账单A.txt", "账单B.txt"]));
 $("#submitOne").addEventListener("click", () => submitSamples(["账单A.txt"]));
 $("#submitFault").addEventListener("click", () => submitSamples(["账单A.txt"], { fault_after: 200 }));
+$("#submitFaultPair").addEventListener("click", () =>
+  submitSamples(["账单A.txt", "账单B.txt"], { fault_after: 200 }));
 $("#reconcile").addEventListener("click", reconcileDone);
 
 $("#uploadForm").addEventListener("submit", async (ev) => {

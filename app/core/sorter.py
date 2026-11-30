@@ -52,6 +52,7 @@ from .parser import (
     write_run_record,
 )
 from .quota import LeaseCancelled, LeasePaused, Quota, QuotaExceeded
+from .remnant import Remnant, RemnantStore
 
 JOB_PENDING = "pending"
 JOB_RUNNING = "running"
@@ -106,10 +107,18 @@ class JobConfig:
 
 
 class SortJob:
-    def __init__(self, job_id, config, quota: Quota, workdir: str):
+    def __init__(
+        self,
+        job_id,
+        config,
+        quota: Quota,
+        workdir: str,
+        remnants: RemnantStore | None = None,
+    ):
         self.id = job_id
         self.config = config
         self.quota = quota
+        self.remnants = remnants
         self.dir = os.path.join(workdir, job_id)
         self.part_path = os.path.join(self.dir, "result.part")
         self.result_path = os.path.join(self.dir, "result.sorted")
@@ -130,6 +139,7 @@ class SortJob:
         self._started_at = None
         self._finished_at = None
         self._finalized = False
+        self._remnant: Remnant | None = None
 
     # -- state ---------------------------------------------------------
     def _set(self, **kwargs) -> None:
@@ -178,6 +188,7 @@ class SortJob:
                 "merge_spills": self._merge_spills,
                 "started_at": self._started_at,
                 "finished_at": self._finished_at,
+                "remnant": self._remnant.to_dict() if self._remnant else None,
             }
 
     def plan(self) -> ScanStats:
@@ -279,15 +290,24 @@ class SortJob:
         except JobCancelled:
             failure = (JOB_CANCELLED, "已取消", "cancelled")
         except InsufficientSpaceError as exc:
+            self._mark_remnant_unavailable(
+                "空间不足，归并写盘未开始，没有残件可留存"
+            )
             failure = (JOB_FAILED, exc.message, exc.error_type)
         except (SimulatedWriteError, WriteFailureError) as exc:
+            self._retain_remnant(exc)
             failure = (JOB_FAILED, exc.message, exc.error_type)
         except SettlementError as exc:
             # Malformed rows and empty statements are reported as-is.
+            self._mark_remnant_unavailable(
+                "账单解析未通过，未进入归并写盘，没有残件可留存"
+            )
             failure = (JOB_FAILED, exc.message, exc.error_type)
         except OSError as exc:
+            self._retain_remnant(exc)
             failure = (JOB_FAILED, f"写盘失败：{exc}", "write_failed")
         except Exception as exc:  # pragma: no cover - defensive
+            self._mark_remnant_unavailable(f"内部错误，未留存残件：{exc!r}")
             failure = (JOB_FAILED, f"内部错误：{exc!r}", "internal")
         finally:
             if failure is not None:
@@ -300,6 +320,47 @@ class SortJob:
                 self._cleanup()
             self._set(_finished_at=time.time())
 
+    def _mark_remnant_unavailable(self, reason: str) -> None:
+        if self.remnants is None or self._remnant is not None:
+            return
+        self._remnant = Remnant.unavailable(self.id, self.config.original_name, reason)
+
+    def _retain_remnant(self, exc: Exception) -> None:
+        """Keep the partial result as the on-site remnant after a write fail."""
+        if self.remnants is None or self._remnant is not None:
+            return
+        if not os.path.exists(self.part_path):
+            self._remnant = Remnant.unavailable(
+                self.id,
+                self.config.original_name,
+                f"失败发生在最终结果写出之前或没有写出字节，没有残件可留存（{exc}）",
+            )
+            return
+        try:
+            with self._lock:
+                charged_part = self._on_disk
+            record, released_part = self.remnants.retain(
+                self.id,
+                self.config.original_name,
+                self.part_path,
+                charged_part,
+            )
+            self._remnant = record
+            # The partial bytes left this job's ledger (the remnant store
+            # now charges them separately).  Subtract exactly what the store
+            # returned so _cleanup later frees only the job's own files.
+            with self._lock:
+                self._on_disk = max(0, self._on_disk - released_part)
+        except OSError as retain_exc:
+            # The partial stays in the job directory and is charged as
+            # normal; _cleanup deletes it and returns those bytes.  The page
+            # explains why no remnant can be downloaded.
+            self._remnant = Remnant.unavailable(
+                self.id,
+                self.config.original_name,
+                f"残件无法留存：{retain_exc}",
+            )
+
     def _fail(self, state: str, message: str, error_type: str) -> None:
         self._set(_state=state, _message=message, _error_type=error_type)
         self.gate.resume()
@@ -310,7 +371,11 @@ class SortJob:
         A finished result survives: it is the deliverable, and it is not
         counted against the quota any more.  On failure the whole job
         directory goes away, which is what "clear the failed statement's temp
-        files, then hand the space back" requires.
+        files, then hand the space back" requires.  Bytes moved into the
+        on-site remnant were already taken out of this job's ledger when
+        :meth:`_retain_remnant` ran; they stay charged under the
+        :class:`RemnantStore` and are returned only when the remnant itself
+        is deleted.
         """
         if self._finalized:
             return
@@ -330,10 +395,12 @@ class SortJob:
                 else:
                     # Charge for the whole directory accurately even for
                     # files we do not track individually (there are none in
-                    # practice, but do not rely on it).
-                    self._return_bytes(self._on_disk)
+                    # practice, but do not rely on it).  The remnant lives
+                    # outside this directory and keeps its own charge.
                     with self._lock:
+                        other_bytes = self._on_disk
                         self._on_disk = 0
+                    self._return_bytes(other_bytes)
                     shutil.rmtree(self.dir, ignore_errors=True)
         finally:
             with self._lock:

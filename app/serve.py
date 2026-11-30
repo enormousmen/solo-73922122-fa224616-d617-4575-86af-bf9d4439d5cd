@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import re
 
@@ -15,7 +16,12 @@ from flask import (
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from .core.errors import SettlementError
-from .core.manager import JobLimitError, JobNotFoundError, Manager
+from .core.manager import (
+    JobLimitError,
+    JobNotFoundError,
+    Manager,
+    RemnantDeleteError,
+)
 from .core.parser import read_format
 from .core.quota import QuotaExceeded
 from .core.reconcile import reconcile
@@ -155,9 +161,13 @@ def create_app() -> Flask:
 
         created = []
         try:
-            for name, data in uploads:
+            for index, (name, data) in enumerate(uploads):
+                # A fault only makes sense on the first statement of a pair:
+                # the second one stays healthy and demonstrates that a queued
+                # job starts automatically once the remnant is reclaimed.
+                fault = write_fault_after if index == 0 else None
                 created.append(
-                    manager.create_job(name, data, write_fault_after=write_fault_after)
+                    manager.create_job(name, data, write_fault_after=fault)
                 )
         except JobLimitError as exc:
             return jsonify({"error": str(exc)}), 429
@@ -210,6 +220,27 @@ def create_app() -> Flask:
             removed = manager.remove(job_id)
         except JobLimitError as exc:
             return jsonify({"error": str(exc)}), 409
+        except RemnantDeleteError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "error_type": "remnant_delete_failed",
+                    }
+                ),
+                409,
+            )
+        except OSError as exc:
+            # Raised when the retained remnant's own file cannot be removed.
+            return (
+                jsonify(
+                    {
+                        "error": f"残件删除失败，额度暂不归还：{exc}",
+                        "error_type": "remnant_delete_failed",
+                    }
+                ),
+                409,
+            )
         if not removed:
             return jsonify({"error": "任务不存在"}), 404
         return jsonify({"removed": True})
@@ -227,6 +258,75 @@ def create_app() -> Flask:
             as_attachment=True,
             download_name=_download_name(job.config.original_name),
         )
+
+    @app.get("/api/jobs/<job_id>/remnant")
+    def remnant_download(job_id):
+        """Download the on-site remnant of a failed merge write.
+
+        The bytes are snapshotted into memory when the request is accepted,
+        so a later auto-reclaim (or a newer failure replacing this remnant)
+        neither changes the response nor blocks queued jobs.
+        """
+        job = _get(job_id)
+        if job is None:
+            return jsonify({"error": "任务不存在"}), 404
+        remnant = job.snapshot().get("remnant")
+        if not remnant:
+            return (
+                jsonify(
+                    {
+                        "error": "该任务没有残件记录",
+                        "error_type": "remnant_unavailable",
+                    }
+                ),
+                409,
+            )
+        if not remnant.get("downloadable"):
+            return (
+                jsonify(
+                    {
+                        "error": remnant.get("reason") or "残件不可下载",
+                        "error_type": f"remnant_{remnant.get('state', 'unavailable')}",
+                    }
+                ),
+                409,
+            )
+        record = manager.remnants.get(remnant["id"])
+        if record is None or not record.downloadable:
+            return (
+                jsonify(
+                    {
+                        "error": "残件已被回收，无法下载",
+                        "error_type": "remnant_reclaimed",
+                    }
+                ),
+                409,
+            )
+        data = manager.remnants.read_bytes(record.id)
+        if data is None:
+            return (
+                jsonify(
+                    {
+                        "error": "残件已被回收，无法下载",
+                        "error_type": "remnant_reclaimed",
+                    }
+                ),
+                409,
+            )
+        base = os.path.basename(job.config.original_name) or "账单"
+        stem, ext = os.path.splitext(base)
+        download_name = f"{stem}.partial{ext or '.bin'}"
+        response = send_file(
+            io.BytesIO(data),
+            mimetype="application/octet-stream",
+            as_attachment=True,
+            download_name=download_name,
+        )
+        # Exact original bytes of the on-site remnant, including any
+        # unfinished final line; never transcoded or normalised.
+        response.headers["Content-Length"] = str(len(data))
+        response.headers["X-Remnant-Bytes"] = str(len(data))
+        return response
 
     @app.get("/api/jobs/<job_id>/result")
     def result_preview(job_id):

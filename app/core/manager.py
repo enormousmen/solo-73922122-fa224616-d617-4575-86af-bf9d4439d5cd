@@ -9,6 +9,7 @@ import time
 import uuid
 
 from .quota import Quota
+from .remnant import RemnantStore
 from .sorter import JOB_CANCELLED, JOB_DONE, JOB_FAILED, JobConfig, SortJob
 
 MAX_ACTIVE_JOBS = 2
@@ -23,14 +24,32 @@ class JobNotFoundError(Exception):
     pass
 
 
+class RemnantDeleteError(Exception):
+    """The retained remnant could not be deleted when the job was removed."""
+
+
 class Manager:
     def __init__(self, workdir: str, quota_bytes: int):
         self.workdir = os.path.abspath(workdir)
         os.makedirs(self.workdir, exist_ok=True)
         self.quota = Quota(quota_bytes)
+        self.remnants = RemnantStore(self.workdir, self.quota)
+        # When a queued job cannot fit, give the on-site remnant a chance to
+        # be reclaimed automatically.  The hook runs outside the quota lock.
+        self.quota.set_reclaimer(self._reclaim_for_waiter)
         self._lock = threading.RLock()
         self._jobs: dict[str, SortJob] = {}
         self._order: list[str] = []
+
+    def _reclaim_for_waiter(self, need: int, waiter_owner: str) -> int:
+        def reason(record) -> str:
+            waiter = self._jobs.get(waiter_owner)
+            name = waiter.config.original_name if waiter else waiter_owner
+            return (
+                f"排队作业「{name}」需要 {need} 字节，自动回收该残件以腾出空间"
+            )
+
+        return self.remnants.maybe_reclaim(need, reason)
 
     # -- jobs ----------------------------------------------------------
     def active_count(self) -> int:
@@ -70,6 +89,7 @@ class Manager:
                 ),
                 self.quota,
                 self.workdir,
+                remnants=self.remnants,
             )
             self._jobs[job_id] = job
             self._order.append(job_id)
@@ -82,6 +102,14 @@ class Manager:
                 return False
             if job.active:
                 raise JobLimitError("运行中的任务不能删除，请先取消")
+        # Delete the remnant first, while the job is still registered: a
+        # failed deletion must leave the job (and its failure reason) visible
+        # instead of making it vanish.  Quota is returned only on success.
+        try:
+            self.remnants.evict_for_job(job_id)
+        except OSError as exc:
+            raise RemnantDeleteError(str(exc)) from exc
+        with self._lock:
             self._jobs.pop(job_id, None)
             if job_id in self._order:
                 self._order.remove(job_id)
@@ -102,11 +130,19 @@ class Manager:
                 else []
             )
             doomed = [self._jobs[job_id] for job_id in excess]
-            for job_id in excess:
-                self._jobs.pop(job_id, None)
-                if job_id in self._order:
-                    self._order.remove(job_id)
         for job in doomed:
+            # Evict the remnant while the job is still registered.  Pruning
+            # only trims excess history, so a remnant that refuses deletion
+            # must not crash the submission: keep the job and leave the
+            # failure reason visible on the current record instead.
+            try:
+                self.remnants.evict_for_job(job.id)
+            except OSError:
+                continue
+            with self._lock:
+                self._jobs.pop(job.id, None)
+                if job.id in self._order:
+                    self._order.remove(job.id)
             shutil.rmtree(job.dir, ignore_errors=True)
 
     # -- quota ---------------------------------------------------------

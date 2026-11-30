@@ -226,22 +226,63 @@ class QuotaTests(SorterTestBase):
 
 class FailureTests(SorterTestBase):
     def test_merge_write_fault_releases_space_and_leaves_no_download(self):
-        text_b = sample_b()
-        peak_b = self.peak(text_b, "pb.txt")
-        manager = self.manager(peak_b)
+        # Deterministic timeline: the healthy statement pauses before its
+        # merge holding its spill bytes, so the faulty one can still run and
+        # fail.  The quota is then shrunk so the paused statement cannot fit
+        # beside the retained remnant; resuming it forces the wait loop to
+        # auto-reclaim the remnant and start.
+        stats_a = scan_statement(self.write("fa.txt", sample_a()))
+        stats_b = scan_statement(self.write("hb.txt", sample_b()))
+        manager = self.manager(stats_a.peak_bytes + stats_b.peak_bytes)
+        healthy = manager.create_job("healthy", sample_b().encode())
+        healthy.config.pause_before_merge = True
         faulty = manager.create_job("faulty", sample_a().encode(),
                                     write_fault_after=100)
-        healthy = manager.create_job("healthy", text_b.encode())
-        faulty.start()
         healthy.start()
+        self.assertTrue(wait_for(lambda: healthy.state == "paused"))
+        faulty.start()
         self.assertTrue(wait_for(lambda: faulty.state == "failed", timeout=15),
                         faulty.snapshot())
         self.assertEqual(faulty.snapshot()["error_type"], "merge_write_failed")
         self.assertFalse(os.path.exists(faulty.result_path))
-        # Healthy statement, once waiting, finishes after space is returned.
+        remnant = faulty.snapshot()["remnant"]
+        self.assertEqual(remnant["state"], "retained")
+        self.assertEqual(manager.quota.used,
+                         healthy._on_disk + remnant["bytes_on_disk"])
+
+        # Shrink to the healthy statement's own peak: alongside the remnant
+        # it no longer fits, so resuming must trigger the auto-reclaim.
+        manager.quota.set_capacity(stats_b.peak_bytes)
+        self.assertLess(manager.quota.free, healthy._need())
+        healthy.resume()
         self.assertTrue(wait_for(lambda: healthy.state == "done", timeout=20),
                         healthy.snapshot())
-        self.assertEqual(accounts_of(healthy.result_path), expected_accounts(text_b))
+        self.assertEqual(
+            faulty.snapshot()["remnant"]["state"], "reclaimed",
+            faulty.snapshot()["remnant"],
+        )
+        self.assertIn("自动回收", faulty.snapshot()["remnant"]["reason"])
+        self.assertEqual(accounts_of(healthy.result_path),
+                         expected_accounts(sample_b()))
+        self.assertEqual(manager.quota.used, 0)
+
+    def test_remnant_is_kept_when_no_queued_job_needs_the_space(self):
+        # With room for the healthy job to finish entirely on its own, it
+        # completes without ever being blocked, so nothing is queued on the
+        # remnant and it stays on site and charged until manually deleted.
+        manager = self.manager(256 * 1024)
+        faulty = manager.create_job("faulty", sample_a().encode(),
+                                    write_fault_after=100)
+        healthy = manager.create_job("healthy", sample_b().encode())
+        faulty.start()
+        healthy.start()
+        self.assertTrue(wait_for(lambda: faulty.state == "failed"))
+        self.assertTrue(wait_for(lambda: healthy.state == "done"))
+        remnant = faulty.snapshot()["remnant"]
+        self.assertEqual(remnant["state"], "retained")
+        self.assertEqual(manager.quota.used, remnant["bytes_on_disk"])
+        # Manual deletion returns the bytes.
+        self.assertTrue(manager.remove(faulty.id))
         self.assertEqual(manager.quota.used, 0)
 
     def test_real_disk_write_failure_is_reported_and_cleaned(self):

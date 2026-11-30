@@ -53,6 +53,14 @@ class Quota:
         self._lease_owner: str | None = None
         self._cond = threading.Condition()
         self._waiters: deque[tuple[object, int]] = deque()
+        # Optional hook invoked while a waiter is blocked on space.  It may
+        # free bytes (for example by reclaiming a retained remnant); those
+        # bytes are returned through release_bytes, which wakes the loop.
+        self._reclaimer: Callable[[int, str], int] | None = None
+
+    def set_reclaimer(self, hook: Callable[[int, str], int] | None) -> None:
+        with self._cond:
+            self._reclaimer = hook
 
     # -- inspection ----------------------------------------------------
     @property
@@ -126,8 +134,10 @@ class Quota:
                 )
             entry = (token, need)
             self._waiters.append(entry)
-            try:
-                while True:
+        try:
+            while True:
+                reclaim_need = 0
+                with self._cond:
                     if is_cancelled is not None and is_cancelled():
                         raise LeaseCancelled()
                     if is_paused is not None and is_paused():
@@ -138,17 +148,35 @@ class Quota:
                             free=max(0, self._capacity - self._used),
                             capacity=self._capacity,
                         )
+                    free = self._capacity - self._used
+                    blocked_by_earlier = False
                     if self._lease_owner is None or self._lease_owner == owner:
                         for queued_token, queued_need in list(self._waiters):
-                            if self._capacity - self._used < queued_need:
+                            if free < queued_need:
                                 continue
                             if queued_token is token:
                                 self._lease_owner = owner
                                 return
                             # An earlier waiter fits and must go first.
+                            blocked_by_earlier = True
                             break
+                    # If space (rather than a held lease or an earlier
+                    # waiter) is what blocks this job, ask the reclaimer to
+                    # free whatever it can.  This is evaluated on every pass,
+                    # including the wake-up after another job released its
+                    # lease, so a remnant produced while we waited is reclaimed
+                    # immediately instead of waiting for a timeout.
+                    if not blocked_by_earlier and free < need and self._reclaimer:
+                        reclaim_need = need
                     self._cond.wait(timeout=0.05)
-            finally:
+                # Call the hook without holding the quota lock: the remnant
+                # store takes its own lock and then quota locks, so taking
+                # the store lock here while holding the quota condition
+                # would invert that order and risk a deadlock.
+                if reclaim_need:
+                    self._reclaimer(reclaim_need, owner)
+        finally:
+            with self._cond:
                 try:
                     self._waiters.remove(entry)
                 except ValueError:
@@ -161,6 +189,11 @@ class Quota:
                 self._lease_owner = None
             self._cond.notify_all()
 
+    def notify_waiters(self) -> None:
+        """Wake lease waiters so they re-evaluate space and reclaim."""
+        with self._cond:
+            self._cond.notify_all()
+
     # -- byte accounting ----------------------------------------------
     def charge(self, owner: str, amount: int) -> None:
         """Record bytes written by the lease holder."""
@@ -169,6 +202,18 @@ class Quota:
         with self._cond:
             if self._lease_owner != owner:
                 raise RuntimeError(f"{owner} tried to write without the lease")
+            self._used += amount
+
+    def charge_remnant(self, owner: str, amount: int) -> None:
+        """Charge bytes moved into an on-site remnant.
+
+        Unlike regular writes, a remnant keeps occupying space after the
+        job's writer lease has been released, so this charge is not tied to
+        lease ownership.
+        """
+        if amount <= 0:
+            return
+        with self._cond:
             self._used += amount
 
     def release_bytes(self, owner: str, amount: int) -> None:
