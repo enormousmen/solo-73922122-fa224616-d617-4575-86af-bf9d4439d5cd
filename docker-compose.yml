@@ -1,0 +1,16 @@
+services:
+  sorter:
+    build: .
+    image: settlement-sorter:latest
+    ports:
+      - "8000:8000"
+    environment:
+      SORTER_QUOTA_BYTES: "4096"
+      SORTER_WORKDIR: /data/tmp
+      PORT: "8000"
+    # Temp files are the point of the exercise; keep the work dir on a
+    # writable volume and leave the container filesystem read-only.
+    tmpfs:
+      - /data/tmp:size=64m,mode=1777
+    read_only: true
+    restart: unless-stopped

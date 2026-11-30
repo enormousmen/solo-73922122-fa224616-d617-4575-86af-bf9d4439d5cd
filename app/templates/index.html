@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>结算账单外部排序</title>
+  <style>
+    :root {
+      --bg: #0f172a; --panel: #18233b; --line: #2a3a5f; --text: #e6edf7;
+      --muted: #92a3c2; --accent: #4f9cf9; --ok: #3ecf8e; --warn: #f5b942;
+      --err: #ff6b6b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 14px/1.5 -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+    }
+    main { max-width: 1080px; margin: 0 auto; padding: 28px 20px 60px; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    .sub { color: var(--muted); margin-bottom: 22px; }
+    .panel {
+      background: var(--panel); border: 1px solid var(--line);
+      border-radius: 10px; padding: 16px; margin-bottom: 16px;
+    }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    label { color: var(--muted); }
+    input[type=text], input[type=number] {
+      background: #0d1628; color: var(--text); border: 1px solid var(--line);
+      border-radius: 6px; padding: 7px 9px; width: 130px;
+    }
+    button {
+      background: var(--accent); color: #06121f; border: 0; border-radius: 6px;
+      padding: 8px 14px; font-weight: 600; cursor: pointer;
+    }
+    button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .gauge { margin-top: 12px; }
+    .bar { height: 10px; background: #0d1628; border-radius: 5px; overflow: hidden; }
+    .bar > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .2s; }
+    .gauge small { color: var(--muted); }
+    .job { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 10px; }
+    .job header { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+    .job h3 { margin: 0; font-size: 15px; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
+    .badge.running { color: var(--accent); border-color: var(--accent); }
+    .badge.paused { color: var(--warn); border-color: var(--warn); }
+    .badge.done { color: var(--ok); border-color: var(--ok); }
+    .badge.failed, .badge.cancelled { color: var(--err); border-color: var(--err); }
+    .job .meta { color: var(--muted); font-size: 12px; margin: 6px 0; }
+    .job .msg.err { color: var(--err); }
+    .job .msg.ok { color: var(--ok); }
+    .actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+    a.dl { color: var(--ok); font-weight: 600; }
+    .notice { min-height: 20px; margin-top: 10px; }
+    .notice.err { color: var(--err); }
+    .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+    code { background: #0d1628; padding: 1px 5px; border-radius: 4px; }
+    details { margin-top: 10px; color: var(--muted); }
+  </style>
+</head>
+<body>
+<main>
+  <h1>结算账单外部排序</h1>
+  <div class="sub">
+    两路账单逐组核对：内存中每单最多 32 条已解析明细，按账号升序输出，同账号保持原行序。
+    排序段、归并中间段和未完成的结果共用一个暂存额度。
+  </div>
+
+  <section class="panel">
+    <div class="row">
+      <label for="quota">暂存额度</label>
+      <input id="quota" type="text" value="4KiB" aria-label="暂存额度">
+      <button id="applyQuota">应用额度</button>
+      <span style="flex:1"></span>
+      <button id="submitTwo">提交两份内置样例</button>
+      <button id="submitOne" class="ghost">只提交样例 A</button>
+      <button id="submitFault" class="ghost" title="在归并写出结果的过程中注入写盘失败">提交 A（归并中途写盘失败）</button>
+    </div>
+    <div class="gauge">
+      <div class="bar"><i id="quotaBar"></i></div>
+      <small id="quotaText">正在读取…</small>
+    </div>
+    <div class="notice" id="notice" role="status"></div>
+    <div class="row" style="margin-top:6px">
+      <button id="reconcile" class="ghost">逐组核对最近两个完成单</button>
+      <small style="color:var(--muted)">按对账号分组比较两边行数</small>
+    </div>
+    <pre id="reconResult" style="display:none;background:#0d1628;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;max-height:260px;font-size:12px"></pre>
+    <details>
+      <summary>上传自己的账单（最多两份）</summary>
+      <form id="uploadForm" class="row" style="margin-top:10px">
+        <input type="file" name="file" multiple accept=".txt,.csv,.tsv">
+        <button type="submit">上传并排序</button>
+      </form>
+      <div class="hint">
+        支持制表符/逗号分隔的 UTF-8 文本；表头含“账号/account”等列名时自动识别账号列，否则取第一列。
+      </div>
+    </details>
+  </section>
+
+  <section class="panel">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <strong>任务</strong>
+      <small style="color:var(--muted)">页面每 400ms 刷新一次</small>
+    </div>
+    <div id="jobs"><div class="hint">还没有任务。</div></div>
+  </section>
+</main>
+
+<script>
+const $ = (sel) => document.querySelector(sel);
+const jobsEl = $("#jobs");
+const noticeEl = $("#notice");
+
+function say(msg, isError = false) {
+  noticeEl.textContent = msg || "";
+  noticeEl.className = "notice" + (isError ? " err" : "");
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, options);
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* empty */ }
+  if (!res.ok) {
+    const msg = (data && data.error) || `请求失败（HTTP ${res.status}）`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function fmtBytes(n) {
+  if (n == null) return "—";
+  if (n >= 1048576) return (n / 1048576).toFixed(2) + " MiB";
+  if (n >= 1024) return (n / 1024).toFixed(1) + " KiB";
+  return n + " B";
+}
+
+function fmtState(s) {
+  return ({
+    pending: "排队中", running: "运行中", paused: "已暂停",
+    done: "已完成", failed: "失败", cancelled: "已取消"
+  })[s] || s;
+}
+
+function renderQuota(q) {
+  const used = Math.min(q.used, q.capacity);
+  const pct = q.capacity ? (used / q.capacity) * 100 : 0;
+  $("#quotaBar").style.width = pct.toFixed(1) + "%";
+  $("#quotaBar").style.background = pct > 95 ? "var(--err)" : "var(--accent)";
+  const waiting = q.waiting ? `，${q.waiting} 单等待额度` : "";
+  $("#quotaText").textContent =
+    `已用 ${fmtBytes(q.used)} / 总额度 ${fmtBytes(q.capacity)}（剩余 ${fmtBytes(q.free)}${waiting}）`;
+}
+
+function renderJobs(jobs) {
+  if (!jobs.length) {
+    jobsEl.innerHTML = '<div class="hint">还没有任务。</div>';
+    return;
+  }
+  jobsEl.innerHTML = "";
+  for (const job of jobs) {
+    const el = document.createElement("article");
+    el.className = "job";
+    const pct = job.total ? Math.min(100, (job.progress / job.total) * 100) : 0;
+    const stats = job.stats || {};
+    const canPause = job.state === "running";
+    const canResume = job.state === "paused";
+    const canCancel = ["running", "paused", "pending"].includes(job.state);
+    const canDelete = ["done", "failed", "cancelled"].includes(job.state);
+    const phase = ({ scan: "扫描", spill: "生成排序段", merge: "归并", finish: "收尾" })[job.phase] || job.phase;
+    el.innerHTML = `
+      <header>
+        <h3>${escapeHtml(job.name)}</h3>
+        <span class="badge ${job.state}">${fmtState(job.state)}</span>
+      </header>
+      <div class="meta">
+        ${phase} · ${job.progress}/${job.total} 行
+        ${stats.run_count ? ` · 排序段 ${stats.run_count} 个 · 单段上限 32 行` : ""}
+        ${stats.peak_bytes ? ` · 预计峰值 ${fmtBytes(stats.peak_bytes)}` : ""}
+        ${job.temp_bytes ? ` · 暂存占用 ${fmtBytes(job.temp_bytes)}` : ""}
+      </div>
+      <div class="bar"><i style="width:${pct}%;background:${job.state === 'failed' ? 'var(--err)' : job.state === 'paused' ? 'var(--warn)' : 'var(--accent)'}"></i></div>
+      <div class="msg ${job.state === 'failed' ? 'err' : job.state === 'done' ? 'ok' : ''}">${escapeHtml(job.message || "")}</div>
+      <div class="actions">
+        <button class="ghost" data-act="pause" data-id="${job.id}" ${canPause ? "" : "disabled"} title="在下一个检查点暂停（归并过程中也会停下）">暂停</button>
+        <button class="ghost" data-act="resume" data-id="${job.id}" ${canResume ? "" : "disabled"}>继续</button>
+        <button class="ghost" data-act="cancel" data-id="${job.id}" ${canCancel ? "" : "disabled"}>取消</button>
+        ${job.state === "done" ? `<a class="dl" href="/api/jobs/${job.id}/download">下载完整结果</a>` : ""}
+        <button class="ghost" data-act="delete" data-id="${job.id}" ${canDelete ? "" : "disabled"}>删除</button>
+      </div>`;
+    jobsEl.appendChild(el);
+  }
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[c]);
+}
+
+let lastDone = [];
+
+async function reconcileDone() {
+  const done = lastDone.filter((j) => j.state === "done").slice(-2);
+  if (done.length < 2) { say("需要两个已完成的任务", true); return; }
+  try {
+    const report = await api(`/api/reconcile?left=${done[0].id}&right=${done[1].id}`);
+    const lines = [
+      `左：${report.left.name}（${report.left_rows} 行）　右：${report.right.name}（${report.right_rows} 行）`,
+      `账号 ${report.account_count} 个：两边都有 ${report.matched}，仅左 ${report.left_only}，仅右 ${report.right_only}`,
+      "",
+      ...report.accounts.map((a) =>
+        `${a.account}\t左 ${a.left_rows}\t右 ${a.right_rows}\t${a.status === "matched" ? "对得上" : a.status === "left_only" ? "仅左" : "仅右"}`),
+    ];
+    const box = $("#reconResult");
+    box.textContent = lines.join("\n");
+    box.style.display = "block";
+  } catch (err) {
+    say(err.message, true);
+  }
+}
+
+async function refresh() {
+  try {
+    const state = await api("/api/state");
+    renderQuota(state.quota);
+    renderJobs(state.jobs);
+    lastDone = state.jobs;
+  } catch (err) {
+    say(err.message, true);
+  }
+}
+
+jobsEl.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button[data-act]");
+  if (!btn) return;
+  const { act, id } = btn.dataset;
+  try {
+    if (act === "delete") {
+      await api(`/api/jobs/${id}`, { method: "DELETE" });
+    } else {
+      await api(`/api/jobs/${id}/${act}`, { method: "POST" });
+    }
+    say("");
+  } catch (err) {
+    say(err.message, true);
+  }
+  refresh();
+});
+
+$("#applyQuota").addEventListener("click", async () => {
+  const quota = $("#quota").value.trim();
+  try {
+    const state = await api("/api/quota", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ quota }),
+    });
+    renderQuota(state.quota);
+    say(`额度已设为 ${fmtBytes(state.quota.capacity)}`);
+  } catch (err) {
+    say(err.message, true);
+  }
+  refresh();
+});
+
+async function submitSamples(names, extra = {}) {
+  try {
+    await api("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ samples: names, ...extra }),
+    });
+    say(`已提交 ${names.length} 单`);
+  } catch (err) {
+    say(err.message, true);
+  }
+  refresh();
+}
+
+$("#submitTwo").addEventListener("click", () => submitSamples(["账单A.txt", "账单B.txt"]));
+$("#submitOne").addEventListener("click", () => submitSamples(["账单A.txt"]));
+$("#submitFault").addEventListener("click", () => submitSamples(["账单A.txt"], { fault_after: 200 }));
+$("#reconcile").addEventListener("click", reconcileDone);
+
+$("#uploadForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const form = new FormData();
+  for (const file of ev.target.querySelector("input[type=file]").files) {
+    form.append("file", file);
+  }
+  if (!form.has("file")) { say("请选择文件", true); return; }
+  try {
+    await api("/api/jobs", { method: "POST", body: form });
+    say("已上传并开始排序");
+    ev.target.reset();
+  } catch (err) {
+    say(err.message, true);
+  }
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 400);
+</script>
+</body>
+</html>
